@@ -28,6 +28,8 @@ v1.325는 게임 서비스 약 2달이 지난 시점의 클라이언트입니다
 
 ## 실행 방법
 
+현재 저장소를 복제한 뒤 Windows에서 테스트하려면 [Windows 테스트 가이드](docs/windows-testing.md)를 참고하세요.
+
 [클라이언트 다운로드](https://drive.google.com/file/d/1ZnlqomkJ58C7djYhDAkFgFsNB7RA_zRK/view?usp=sharing)
 
 ### 1. 데이터베이스 실행 (Docker)

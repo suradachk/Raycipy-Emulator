@@ -28,6 +28,8 @@ One currently known issue is that enabling the engine sound may cause distorted 
 
 ## How to Run
 
+For a fresh clone of this repository, follow the [Windows testing guide](docs/windows-testing.md).
+
 [Download Client](https://drive.google.com/file/d/1ZnlqomkJ58C7djYhDAkFgFsNB7RA_zRK/view?usp=sharing)
 
 ### 1. Run Database (Docker)
