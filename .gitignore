@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.env
+.idea/
+.vscode/
+data/Raycity_db.json
+
+/RayCity/
+/imports/
+/scratch/
+/*.log
+/server_list_body.bin

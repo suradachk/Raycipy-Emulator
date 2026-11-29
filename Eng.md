@@ -30,11 +30,38 @@ One currently known issue is that enabling the engine sound may cause distorted 
 
 [Download Client](https://drive.google.com/file/d/1ZnlqomkJ58C7djYhDAkFgFsNB7RA_zRK/view?usp=sharing)
 
-Run the server through `main.py`, then launch the game with `Raycity.exe`.
+### 1. Run Database (Docker)
+Start the MariaDB container:
+```bash
+# Start Docker DB in background
+start_db_docker.bat
+# or
+docker compose up -d db
+```
+*(If Docker is not running, the server automatically falls back to local JSON `data/Raycity_db.json`.)*
 
-At the login stage, enter any ID you want to use and connect to the server.  
-An account will be created automatically.  
-Created accounts are saved in `Raycity_db.json`.
+### 2. Run Server
+```bash
+# Start Python server (Run as administrator recommended)
+start_server.bat
+# or
+python main.py
+
+# Or start both DB and Server together in Docker:
+start_all_docker.bat
+```
+
+### 3. Launch Client
+- Copy `stock.jmd` to the client folder (unlocks all vehicles/items in shop).
+- Launch `Raycity.exe` in **Windows XP (Service Pack 3) Compatibility mode** and **as Administrator**.
+- At login stage, enter any ID and password to auto-create an account.
+
+## Configuration (.env)
+You can configure IP and ports via `.env`:
+- `RAYCITY_SERVER_IP`: IP for clients to connect (default: `127.0.0.1`)
+- `RAYCITY_DB_ENGINE`: `auto` (default - tries Docker MySQL, falls back to JSON), `mysql`, `json`
+- `RAYCITY_DB_HOST`: `127.0.0.1` (port: `3306`)
+- `RAYCITY_DB_USER`: `raycity` / `RAYCITY_DB_PASSWORD`: `raycity123`
 
 ## Features
 

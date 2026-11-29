@@ -30,10 +30,38 @@ v1.325는 게임 서비스 약 2달이 지난 시점의 클라이언트입니다
 
 [클라이언트 다운로드](https://drive.google.com/file/d/1ZnlqomkJ58C7djYhDAkFgFsNB7RA_zRK/view?usp=sharing)
 
-`main.py`를 통해 서버를 실행하고, `Raycity.exe`로 게임에 접속하면 됩니다.  
+### 1. 데이터베이스 실행 (Docker)
+MariaDB 컨테이너를 실행합니다:
+```bash
+# Docker DB 실행 (백그라운드)
+start_db_docker.bat
+# 또는
+docker compose up -d db
+```
+*(Docker가 없거나 실행하지 않으면 자동으로 로컬 JSON 파일 `data/Raycity_db.json`을 사용합니다.)*
 
-로그인 스테이지에서 사용하고 싶은 ID를 입력하고 서버에 접속하면 계정이 자동 생성됩니다.  
-생성된 계정은 `Raycity_db.json`에 저장됩니다.
+### 2. 서버 실행
+```bash
+# Python 서버 실행 (관리자 권한 권장)
+start_server.bat
+# 또는
+python main.py
+
+# 또는 Docker로 DB와 서버를 모두 한번에 실행:
+start_all_docker.bat
+```
+
+### 3. 클라이언트 실행
+- `stock.jmd` 파일을 클라이언트 폴더에 복사합니다 (상점 전체 아이템/차량 개방).
+- `Raycity.exe`를 **Windows XP (Service Pack 3) 호환성 모드** 및 **관리자 권한**으로 실행합니다.
+- 로그인 창에서 원하는 ID와 비밀번호를 입력하면 계정이 자동 생성됩니다.
+
+## 설정 (.env)
+`.env` 파일을 통해 서버 IP 및 포트, DB 연결을 자유롭게 변경할 수 있습니다:
+- `RAYCITY_SERVER_IP`: 클라이언트가 접속할 IP (기본: `127.0.0.1`)
+- `RAYCITY_DB_ENGINE`: `auto` (기본값 - Docker MySQL 우선, 실패 시 JSON), `mysql`, `json`
+- `RAYCITY_DB_HOST`: `127.0.0.1` (Docker: `3306`)
+- `RAYCITY_DB_USER`: `raycity` / `RAYCITY_DB_PASSWORD`: `raycity123`
 
 ## 기능
 - HTTP

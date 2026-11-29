@@ -1,0 +1,47 @@
+services:
+  db:
+    image: mariadb:10.11
+    container_name: raycity-db
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: raycity_db
+      MYSQL_USER: raycity
+      MYSQL_PASSWORD: raycity123
+    ports:
+      - "3306:3306"
+    volumes:
+      - db_data:/var/lib/mysql
+      - ./sql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  emulator:
+    build: .
+    container_name: raycity-emulator
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "80:80/tcp"
+      - "2180:2180/tcp"
+      - "2180:2180/udp"
+      - "2181:2181/tcp"
+      - "2181:2181/udp"
+    environment:
+      - RAYCITY_SERVER_IP=127.0.0.1
+      - RAYCITY_DB_ENGINE=mysql
+      - RAYCITY_DB_HOST=db
+      - RAYCITY_DB_PORT=3306
+      - RAYCITY_DB_USER=raycity
+      - RAYCITY_DB_PASSWORD=raycity123
+      - RAYCITY_DB_NAME=raycity_db
+    volumes:
+      - ./data:/app/data
+
+volumes:
+  db_data:

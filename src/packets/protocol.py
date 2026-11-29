@@ -67,6 +67,8 @@ KNOWN_PACKET_NAMES = (
     "CarInfo",
     "SecCarInfo",
     "Inventory",
+    "PqGetServerList",
+    "PrGetServerList",
 )
 
 
@@ -97,6 +99,8 @@ PQ_ENTER_CHANNEL = CLASS_IDS["PqEnterChannel"]
 PR_ENTER_CHANNEL = CLASS_IDS["PrEnterChannel"]
 PQ_ENTER_FIELD = CLASS_IDS["PqEnterField"]
 PR_ENTER_FIELD = CLASS_IDS["PrEnterField"]
+PQ_GET_SERVER_LIST = CLASS_IDS["PqGetServerList"]
+PR_GET_SERVER_LIST = CLASS_IDS["PrGetServerList"]
 
 
 @dataclass(frozen=True)
@@ -138,7 +142,7 @@ def make_pc_first_accept() -> bytes:
     field1 = 0
     field2 = 0xA815B623 << 32
     shift = 0
-    body = b"\x00" + struct.pack("<QQB", field1, field2, shift)
+    body = struct.pack("<QQB", field1, field2, shift)
     return build_object_frame(PC_FIRST_ACCEPT, body)
 
 
@@ -151,11 +155,14 @@ def make_pr_first_packet(
     Build PrFirstPacket.
 
     The client exits from its PrFirstPacket handler when status is non-zero.
-    The following two 16-bit fields are forwarded into the client's patch/version
-    context; for the 1.325 client they should carry 1325 (0x052D).
+    The wire format expected by PrFirstPacket::Deserialize (0x442AD2) is:
+      - 1 byte:  status (0 = success)
+      - 2 bytes: version (uint16)
+      - 2 bytes: patch_version (uint16)
+      - 4 bytes: vector/string count (uint32 = 0 for empty)
     """
-    body = b"\x00" + struct.pack(
-        "<BHHB",
+    body = struct.pack(
+        "<BHHI",
         status & 0xFF,
         version & 0xFFFF,
         patch_version & 0xFFFF,

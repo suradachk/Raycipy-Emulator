@@ -1,0 +1,92 @@
+{
+  "4": {
+    "name": "mato",
+    "price": 10000,
+    "level": 1
+  },
+  "14": {
+    "name": "Mio",
+    "price": 10000,
+    "level": 1
+  },
+  "8": {
+    "name": "Cyan",
+    "price": 10000,
+    "level": 4
+  },
+  "11": {
+    "name": "versante3",
+    "price": 100,
+    "level": 5
+  },
+  "75": {
+    "name": "Steam 3",
+    "price": 35000,
+    "level": 9
+  },
+  "12": {
+    "name": "Ever 4",
+    "price": 38000,
+    "level": 11
+  },
+  "15": {
+    "name": "lego",
+    "price": 120000,
+    "level": 14
+  },
+  "6": {
+    "name": "sonnet6",
+    "price": 150000,
+    "level": 15
+  },
+  "10": {
+    "name": "spa",
+    "price": 240000,
+    "level": 16
+  },
+  "9": {
+    "name": "tusco",
+    "price": 290000,
+    "level": 17
+  },
+  "18": {
+    "name": "margio",
+    "price": 350000,
+    "level": 18
+  },
+  "48": {
+    "name": "Bullet III",
+    "price": 400000,
+    "level": 19
+  },
+  "70": {
+    "name": "echo",
+    "price": 450000,
+    "level": 20
+  },
+  "5": {
+    "name": "torino",
+    "price": 700000,
+    "level": 22
+  },
+  "2": {
+    "name": "altoqq",
+    "price": 950000,
+    "level": 24
+  },
+  "64": {
+    "name": "M8",
+    "price": 980000,
+    "level": 25
+  },
+  "67": {
+    "name": "inno8",
+    "price": 1800000,
+    "level": 27
+  },
+  "87": {
+    "name": "je98",
+    "price": 99800,
+    "level": 14
+  }
+}

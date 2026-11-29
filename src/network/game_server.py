@@ -6,10 +6,12 @@ from typing import Optional
 
 from src.game.database import db, Character
 from src.packets.protocol import (
+    RAYCITY_1325_VERSION,
     PacketBuffer,
     PacketReader,
     PacketWriter,
     build_packet,
+    make_pc_first_accept,
     make_pr_first_packet as build_pr_first_packet,
 )
 from src.packets.packet_registry import Packet, packet_name
@@ -40,23 +42,11 @@ def allocate_game_agent_id() -> int:
     return GAME_AGENT_ID
 
 
-import time as _time
-
-
 def read_base_u32(payload: bytes, default: int = 0) -> int:
     if len(payload) >= 5:
         return int.from_bytes(payload[1:5], "little")
     if len(payload) >= 4:
         return int.from_bytes(payload[:4], "little")
-    return default
-
-
-def read_base_u32_index(payload: bytes, index: int, default: int = 0) -> int:
-    offset = 1 + index * 4
-    if len(payload) >= offset + 4:
-        return int.from_bytes(payload[offset:offset + 4], "little")
-    if index == 0:
-        return read_base_u32(payload, default)
     return default
 
 
@@ -79,7 +69,11 @@ def ip_to_wire_u32(ip: str) -> int:
     return int.from_bytes(octets, "little")
 
 
-def make_pc_game_agent_list(ip: str = "127.0.0.1", port: int = 2181) -> bytes:
+def make_pc_game_agent_list(ip: Optional[str] = None, port: Optional[int] = None) -> bytes:
+    if ip is None:
+        ip = os.environ.get("RAYCITY_SERVER_IP", "127.0.0.1").strip()
+    if port is None:
+        port = int(os.environ.get("RAYCITY_GAME_PORT", "2181"))
     w = PacketWriter()
     w.write_u8(0)
     w.write_u32(1)
@@ -96,7 +90,6 @@ def make_pr_login_agent(success: bool = True, agent_key: Optional[int] = None) -
     # PcGameAgentList item id used to find the pending agent entry.
     if agent_key is None:
         agent_key = get_game_agent_id()
-    w.write_u8(0)
     w.write_u8(0 if success else 1)
     w.write_u32(agent_key)
     allowed_packets = [Packet.PqEnterField] if success else []
@@ -108,11 +101,9 @@ def make_pr_login_agent(success: bool = True, agent_key: Optional[int] = None) -
 
 def make_pr_enter_field(success: bool, enter_key: int = 1) -> bytes:
     w = PacketWriter()
-    w.write_u8(0)
-    # PrEnterField serializes two u32s after Object base: object+0x20 is the
-    # key the login state compares, object+0x24 is the status.
     w.write_u32(enter_key if success else 0)
     w.write_u32(0 if success else 1)
+    w.write_u32(0)
     return build_packet(Packet.PrEnterField, w.getvalue())
 
 
@@ -139,12 +130,6 @@ def make_pr_get_race_list(races: list) -> bytes:
         w.write_u8(race["max_players"])
         w.write_u8(1 if race["is_open"] else 0)
     return build_packet(Packet.PrGetRaceList, w.getvalue())
-
-
-def make_pr_time_sync(server_time: int) -> bytes:
-    w = PacketWriter()
-    w.write_u32(server_time)
-    return build_packet(Packet.PrTimeSync, w.getvalue())
 
 
 # ─── Session ──────────────────────────────────────────────────────────────────
@@ -211,6 +196,9 @@ class GameSession:
         logger.info("Game client connected: %s", self.peer)
         ACTIVE_GAME_SESSIONS.add(self)
         try:
+            self.send(make_pc_first_accept())
+            await self.writer.drain()
+            logger.info("SENT PcFirstAccept to game client %s", self.peer)
             logger.info("Waiting for client game-agent packets from %s", self.peer)
             while True:
                 data = await asyncio.wait_for(self.reader.read(4096), timeout=120.0)
@@ -291,6 +279,7 @@ class GameSession:
             )
 
     def on_first_packet(self, payload: bytes):
+        version = RAYCITY_1325_VERSION
         if len(payload) >= 5:
             base_flag = payload[0]
             field20 = int.from_bytes(payload[1:5], "little")
@@ -302,21 +291,30 @@ class GameSession:
                 field20,
                 field20,
             )
+            if 1000 <= field20 <= 9999:
+                version = field20
+            elif 1000 <= (field20 & 0xFFFF) <= 9999:
+                version = field20 & 0xFFFF
         else:
             logger.info("PqFirstPacket from %s body_len=%d", self.peer, len(payload))
-        response = build_pr_first_packet()
+        response = build_pr_first_packet(status=0, version=version, patch_version=version)
         self.send(response)
         logger.info(
-            "SENT PrFirstPacket len=%d class=0x%08X status=0 version=0x052D to %s",
+            "SENT PrFirstPacket len=%d class=0x%08X status=0 version=0x%04X to %s",
             len(response),
             Packet.PrFirstPacket,
+            version,
             self.peer,
         )
 
     async def on_login_agent(self, payload: bytes):
-        request_key = read_base_u32(payload)
-        selected_char_id = read_base_u32_index(payload, 1)
-        profile_key = read_base_u32_index(payload, 2)
+        if len(payload) < 12:
+            logger.warning("Incomplete PqLoginAgent from %s", self.peer)
+            return
+        request_key = int.from_bytes(payload[:4], "little")
+        selected_char_id = int.from_bytes(payload[4:8], "little")
+        profile_key = int.from_bytes(payload[8:12], "little")
+        self.char = db.get_character(selected_char_id)
         response_agent_id = get_game_agent_id()
         enter_key, enter_key_mode = choose_enter_field_key(
             request_key,
@@ -347,10 +345,9 @@ class GameSession:
 
     async def on_enter_field(self, payload: bytes):
         self.client_enter_field_seen = True
-        enter_key = read_base_u32(payload)
-        self.char = db.get_character(enter_key) if enter_key else latest_character()
+        enter_key = int.from_bytes(payload[:4], "little") if len(payload) >= 4 else 0
         if not self.char:
-            self.char = latest_character()
+            self.char = db.get_character(enter_key) if enter_key else latest_character()
         logger.info(
             "PqEnterField enter_key=%d selected_id=%s from %s",
             enter_key,
@@ -631,8 +628,11 @@ class GameSession:
         self.send(build_packet(Packet.PrJoinRace, w.getvalue()))
 
     def on_time_sync(self, payload: bytes):
-        server_ms = int(_time.time() * 1000) & 0xFFFFFFFF
-        self.send(make_pr_time_sync(server_ms))
+        from src.network.udp_server import make_time_sync_body
+
+        if len(payload) >= 4:
+            client_tick = int.from_bytes(payload[:4], "little")
+            self.send(build_packet(Packet.PrTimeSync, make_time_sync_body(client_tick)))
 
 
 # ─── Server entry point ───────────────────────────────────────────────────────

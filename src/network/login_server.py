@@ -1,6 +1,10 @@
 import asyncio
+import json
 import logging
+import os
 import struct
+import zlib
+from pathlib import Path
 from typing import Optional
 
 from src.game.database import (
@@ -18,16 +22,74 @@ from src.game.database import (
     InventoryItem,
 )
 from src.packets.protocol import (
+    RAYCITY_1325_VERSION,
     PacketBuffer,
     PacketWriter,
+    build_object_frame,
     build_packet,
     make_pc_first_accept,
-    make_pr_first_packet as build_pr_first_packet,
+    make_pr_first_packet,
 )
 from src.packets.packet_registry import Packet, packet_name
 
 logger = logging.getLogger("LoginServer")
 ACTIVE_LOGIN_SESSIONS = set()
+
+
+def _build_server_list_body(server_ip: str = "127.0.0.1", server_port: int = 2181) -> bytes:
+    """
+    Build the PrGetServerList body from Raycity.0m.
+    The decompressed inner object (starting with 0xaa27) is sent as-is,
+    with IP addresses patched to match the actual server.
+    """
+    om_path = os.path.join(os.path.dirname(__file__), "..", "..", "RayCity", "Raycity.0m")
+    om_path = os.path.normpath(om_path)
+    if not os.path.exists(om_path):
+        logger.warning("Raycity.0m not found at %s, sending empty server list", om_path)
+        return b""
+    with open(om_path, "rb") as f:
+        raw = f.read()
+    # Outer header is 18 bytes, then zlib-compressed inner data
+    decomp = zlib.decompress(raw[18:])
+    # Inner object starts at offset 10 (outer 10-byte prefix)
+    body = bytearray(decomp[10:])
+
+    def replace_string_field(buf: bytearray, search_name_utf16: bytes, old_value: str, new_value: str) -> bytearray:
+        """Replace all occurrences of old_value for attribute search_name_utf16."""
+        name_idx = bytes(buf).find(search_name_utf16)
+        while name_idx != -1:
+            len_off = name_idx + len(search_name_utf16)
+            if len_off + 4 > len(buf):
+                break
+            old_bytes_len = struct.unpack_from("<I", buf, len_off)[0]
+            if old_bytes_len == len(old_value) and len_off + 4 + old_bytes_len * 2 <= len(buf):
+                current_val = bytes(buf[len_off + 4: len_off + 4 + old_bytes_len * 2]).decode("utf-16le")
+                if current_val == old_value:
+                    new_bytes = new_value.encode("utf-16le")
+                    new_len_bytes = struct.pack("<I", len(new_value))
+                    result = bytes(buf[:len_off]) + new_len_bytes + new_bytes + bytes(buf[len_off + 4 + old_bytes_len * 2:])
+                    buf = bytearray(result)
+                    # Restart search from beginning to pick up any remaining occurrences
+                    name_idx = bytes(buf).find(search_name_utf16)
+                    continue
+            name_idx = bytes(buf).find(search_name_utf16, name_idx + 1)
+        return buf
+
+    # Patch all IP/port entries in the serverlist
+    # Both servers in Raycity.0m point to bad IPs (127.000.000.01 / 127.000.001.01)
+    # Replace them with the actual server IP
+    for bad_ip in ["127.000.000.01", "127.000.001.01"]:
+        body = replace_string_field(body, b"i\x00p\x00", bad_ip, server_ip)
+    # Patch port: replace '2180' with actual port if different
+    if server_port != 2180:
+        for _ in range(2):
+            body = replace_string_field(body, b"p\x00o\x00r\x00t\x00", "2180", str(server_port))
+
+    # Clean server and channel display names
+    body = replace_string_field(body, b"n\x00a\x00m\x00e\x00", "ePHacked!!!!", "RayCity Main")
+    body = replace_string_field(body, b"n\x00a\x00m\x00e\x00", "Hacked", "Channel 1")
+
+    return bytes(body)
 
 
 CAR_MODELS = {
@@ -59,7 +121,7 @@ CAR_MODELS = {
     "bzo": (26, 6),
     "romans": (27, 6),
     "grafico": (28, 5),
-    "escarabajo": (29, 6),
+    "escarabajo": (2001, 9),
     "mayer": (30, 4),
     "milano": (31, 6),
     "anx": (32, 6),
@@ -84,6 +146,9 @@ CAR_MODELS = {
     "jatcar": (1001, 6),
 }
 CAR_MODEL_BY_ID = {model_id: (name, grade) for name, (model_id, grade) in CAR_MODELS.items()}
+DEALER_CARS = json.loads(
+    (Path(__file__).resolve().parents[1] / "game" / "dealer_cars.json").read_text(encoding="utf-8")
+)
 
 
 def is_name_char(ch: str) -> bool:
@@ -174,10 +239,9 @@ def read_base_u32(payload: bytes, default: int = 0) -> int:
 
 
 def read_pq_get_car_info(payload: bytes) -> tuple[int, int, int]:
-    char_id = struct.unpack_from("<I", payload, 1)[0] if len(payload) >= 5 else 0
-    car_id = struct.unpack_from("<I", payload, 5)[0] if len(payload) >= 9 else 0
-    flag = payload[9] if len(payload) >= 10 else 0
-    return char_id, car_id, flag
+    # The 1.627 client sends the two IDs directly after the class ID.
+    offset = 1 if len(payload) == 10 else 0
+    return struct.unpack_from("<IIB", payload, offset) if len(payload) >= 9 else (0, 0, 0)
 
 
 def decode_login_field(
@@ -265,20 +329,21 @@ def get_selected_car(char: Character, car_id: int = 0) -> Optional[Car]:
 
 def car_model_id(car: Car) -> int:
     if isinstance(car.model_id, int):
+        # Starter cars saved by the older emulator used the 1.325 model ID.
+        if car.model_id == 29:
+            return CAR_MODELS["escarabajo"][0]
         return car.model_id
     return CAR_MODELS.get(str(car.model_id).lower(), (1, 5))[0]
 
 
 def car_grade(car: Car) -> int:
-    if isinstance(car.model_id, int):
-        return CAR_MODEL_BY_ID.get(car.model_id, ("s35", 5))[1]
-    return CAR_MODELS.get(str(car.model_id).lower(), (1, 5))[1]
+    return CAR_MODEL_BY_ID.get(car_model_id(car), ("s35", 5))[1]
 
 
 def car_model_name(car: Car) -> str:
     if isinstance(car.model_id, str):
         return car.model_id
-    return CAR_MODEL_BY_ID.get(car.model_id, ("s35", 5))[0]
+    return CAR_MODEL_BY_ID.get(car_model_id(car), ("s35", 5))[0]
 
 
 def positive_int(value, default: int) -> int:
@@ -359,10 +424,6 @@ def car_mileage(car: Car) -> int:
 
 # ─── Response builders ────────────────────────────────────────────────────────
 
-def make_pr_first_packet() -> bytes:
-    return build_pr_first_packet()
-
-
 def make_pr_login_agent(success: bool = True) -> bytes:
     w = PacketWriter()
     # PrLoginAgent read path (0x436650) starts with the shared packet-base
@@ -389,14 +450,17 @@ def allocate_game_agent_id() -> int:
 
 
 def make_pc_game_agent_list(
-    ip: str = "127.0.0.1",
-    port: int = 2181,
+    ip: Optional[str] = None,
+    port: Optional[int] = None,
     agent_id: Optional[int] = None,
 ) -> bytes:
+    if ip is None:
+        ip = os.environ.get("RAYCITY_SERVER_IP", "127.0.0.1").strip()
+    if port is None:
+        port = int(os.environ.get("RAYCITY_GAME_PORT", "2181"))
     if agent_id is None:
         agent_id = allocate_game_agent_id()
     w = PacketWriter()
-    w.write_u8(0)
     w.write_u32(1)
     write_utf16_string(w, "race")
     w.write_u32(agent_id)
@@ -407,25 +471,32 @@ def make_pc_game_agent_list(
 
 def make_pr_user_login(account: Optional[Account], success: bool) -> bytes:
     w = PacketWriter()
-    w.write_u8(0)
-    w.write_u8(1 if success else 0)
-    if success and account:
-        # Client reads PrUserLogin as: success, account id, u16, UDP enter
-        # key, status/flags, empty vector.  Keep this order aligned with the
-        # 1.325 serializer; the UDP wait state later compares against +0x30.
-        w.write_u32(account.account_id)
-        w.write_u16(0)
-        w.write_u32(account.account_id)
-        w.write_u32(0)
-        w.write_u32(0)
-    else:
-        w.write_u32(1)
+    if not success or not account:
+        w.write_u8(0)  # failure (+0x14)
+        w.write_u32(1) # error code (+0x18)
+        return build_packet(Packet.PrUserLogin, w.getvalue())
+
+    # Success layout matching 1.627 PrUserLogin::Serialize (0x443771) and Deserialize (0x443605):
+    w.write_u8(1)                   # +0x14: success
+    w.write_u32(account.account_id) # +0x1c: account_id
+    w.write_u16(0)                  # +0x20: u16
+    w.write_u32(account.account_id) # +0x24: account_id
+    w.write_u32(0)                  # +0x28: u32
+    w.write_u8(0)                   # +0x34: u8
+    w.write_u8(0)                   # +0x35: u8
+    w.write_u8(0)                   # +0x36: u8
+    w.write_u16(0)                  # +0x38: u16
+    w.write_u16(0)                  # +0x3a: u16
+    w.write_bytes(make_character_info_vector(account.characters))
+    w.write_u8(0)                   # +0x48: u8
+    w.write_u8(0)                   # +0x49: u8
+    w.write_u8(0)                   # +0x4a: u8
     return build_packet(Packet.PrUserLogin, w.getvalue())
 
 
 def make_pr_check_exist_char(exists: bool) -> bytes:
     w = PacketWriter()
-    w.write_u8(0)
+    w.write_u8(0)  # Check completed successfully
     w.write_u8(1 if exists else 0)
     return build_packet(Packet.PrCheckExistCharacter, w.getvalue())
 
@@ -442,18 +513,16 @@ def write_u32_triplet(w: PacketWriter, a: int = 0, b: int = 0, c: int = 0):
     w.write_u32(c)
 
 
-def existing_character_list_selected_car_mode() -> str:
-    return "model"
-
-
-def make_character_info_object(char: Character, selected_car_mode: Optional[str] = None) -> bytes:
+def make_character_info_object(char: Character, *, full_profile: bool = False) -> bytes:
     rp = character_rp_value(char)
     sp_max = character_sp_max(char)
     reserved_stat = character_reserved_stat(char)
     w = PacketWriter()
     w.write_u32(char.char_id)
     write_utf16_string(w, char.name)
-    w.write_u32(0)
+    w.write_u32(0)  # CharacterInfo field at object offset 0x1c
+    for _ in range(3):
+        write_utf16_string(w, "")
     w.write_u16(char.level)
     w.write_u32(char.exp)
     w.write_u32(reserved_stat)
@@ -464,48 +533,29 @@ def make_character_info_object(char: Character, selected_car_mode: Optional[str]
     w.write_u16(char.combo)
     w.write_u8(char.unk_value)
     w.write_u32(rp)
-    w.write_u32(char.mileage)
+    w.write_u32(char.mileage if full_profile else char.selected_car_id)
     w.write_u32(char.town_id)
     write_u32_triplet(w)
     w.write_u16(0)
+    if not full_profile:
+        w.write_u32(0)  # Empty equipment list
+        w.write_u32(0)  # Empty customization list
     w.write_u32(0)
     w.write_u32(rp)
     w.write_u32(reserved_stat)
     write_u32_triplet(w)
     write_u32_triplet(w)
     write_u32_triplet(w)
-    return struct.pack("<I", Packet.CharacterInfo) + w.getvalue()
+    write_u32_triplet(w)
+    if not full_profile:
+        w.write_bytes(struct.pack("<3H", 0, 0, 0))
+    w.write_u32(0)
+    class_id = Packet.SecCharacterInfo if full_profile else Packet.CharacterInfo
+    return struct.pack("<I", class_id) + w.getvalue()
 
 
-def make_sec_character_info_object(char: Character, selected_car_mode: Optional[str] = None) -> bytes:
-    rp = character_rp_value(char)
-    sp_max = character_sp_max(char)
-    reserved_stat = character_reserved_stat(char)
-    w = PacketWriter()
-    w.write_u32(char.char_id)
-    write_utf16_string(w, char.name)
-    w.write_u32(0)
-    w.write_u16(char.level)
-    w.write_u32(char.exp)
-    w.write_u32(reserved_stat)
-    w.write_u32(reserved_stat)
-    w.write_u32(char.money)
-    w.write_bytes(struct.pack("<Q", 0))
-    w.write_u16(sp_max)
-    w.write_u16(char.combo)
-    w.write_u8(char.unk_value)
-    w.write_u32(rp)
-    w.write_u32(char.mileage)
-    w.write_u32(char.town_id)
-    write_u32_triplet(w)
-    w.write_u16(0)
-    w.write_u32(0)
-    w.write_u32(rp)
-    w.write_u32(reserved_stat)
-    write_u32_triplet(w)
-    write_u32_triplet(w)
-    write_u32_triplet(w)
-    return struct.pack("<I", Packet.SecCharacterInfo) + w.getvalue()
+def make_sec_character_info_object(char: Character) -> bytes:
+    return make_character_info_object(char, full_profile=True)
 
 
 def make_field_race_dest_node_object(char: Character) -> bytes:
@@ -567,14 +617,11 @@ def write_select_optional_slots(w: PacketWriter, char: Character, car: Car) -> N
         w.write_u8(0)
 
 
-def make_character_info_vector(
-    chars: list[Character],
-    selected_car_mode: Optional[str] = None,
-) -> bytes:
+def make_character_info_vector(chars: list[Character]) -> bytes:
     w = PacketWriter()
     w.write_u32(len(chars))
     for char in chars:
-        w.write_bytes(make_character_info_object(char, selected_car_mode))
+        w.write_bytes(make_character_info_object(char))
     return w.getvalue()
 
 
@@ -595,6 +642,9 @@ def make_car_info_object(car: Car) -> bytes:
     w.write_u32(car.max_endurance)
     w.write_bytes(struct.pack("<Q", mileage))
     w.write_f32((fuel * 100.0) / max_fuel if max_fuel else 0.0)
+    # CarInfo's additional attributes and default tuning data.
+    w.write_bytes(struct.pack("<BIIB4I", 0, 0, 0, 0, 0, 0, 0, 0))
+    w.write_bytes(struct.pack("<2B3H5I", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
     return struct.pack("<I", Packet.CarInfo) + w.getvalue()
 
 
@@ -615,6 +665,9 @@ def make_sec_car_info_object(car: Car) -> bytes:
     w.write_u32(car.max_endurance)
     w.write_bytes(struct.pack("<Q", mileage))
     w.write_f32((fuel * 100.0) / max_fuel if max_fuel else 0.0)
+    # Additional attributes and tuning data in the bundled client's SecCarInfo.
+    w.write_bytes(struct.pack("<B4IB2I", 0, 0, 0, 0, 0, 0, 0, 0))
+    w.write_bytes(struct.pack("<2B3H5I", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
     return struct.pack("<I", Packet.SecCarInfo) + w.getvalue()
 
 
@@ -726,7 +779,6 @@ def make_pr_get_car_info(
     char: Optional[Character] = None,
 ) -> bytes:
     w = PacketWriter()
-    w.write_u8(0)
     if success and car:
         w.write_bytes(make_car_info_object(car))
         w.write_bytes(make_get_car_info_secondary_object(car, char))
@@ -803,7 +855,6 @@ def make_pr_get_inventory(char: Optional[Character], owner_id: int = 0) -> bytes
 
 def make_pc_update_inventory(char: Optional[Character], owner_id: int = 0) -> bytes:
     w = PacketWriter()
-    w.write_u8(0)
     if char:
         owner_id = inventory_owner_id(char, owner_id)
         w.write_bytes(
@@ -819,10 +870,7 @@ def make_pc_update_inventory(char: Optional[Character], owner_id: int = 0) -> by
 
 
 def make_pr_buy_stock(status: int = 0) -> bytes:
-    w = PacketWriter()
-    w.write_u8(0)
-    w.write_u32(status & 0xFFFFFFFF)
-    return build_packet(Packet.PrBuyStock, w.getvalue())
+    return build_packet(Packet.PrBuyStock, struct.pack("<IIIBII", status, 0, 0, 0, 0, 0))
 
 
 def make_pr_move_inventory_item(status: int = 0, detail: int = 0) -> bytes:
@@ -844,7 +892,6 @@ def make_pr_update_max_combo(status: int = 0, combo: int = 0) -> bytes:
 def make_pc_update_money(char: Optional[Character]) -> bytes:
     money = nonnegative_int(getattr(char, "money", 0) if char else 0, 0)
     w = PacketWriter()
-    w.write_u8(0)
     w.write_u32(money)
     w.write_u32(money)
     w.write_u32(money)
@@ -852,22 +899,19 @@ def make_pc_update_money(char: Optional[Character]) -> bytes:
 
 
 def parse_pq_buy_stock(payload: bytes) -> tuple[int, int, list[int]]:
-    offset = 1
-    if len(payload) < offset + 12:
+    if len(payload) < 20:
         return 0, 0, []
-    shop_id = struct.unpack_from("<I", payload, offset)[0]
-    category = struct.unpack_from("<I", payload, offset + 4)[0]
-    count = struct.unpack_from("<I", payload, offset + 8)[0]
-    offset += 12
-    item_ids: list[int] = []
-    for _ in range(min(count, 64)):
-        if len(payload) < offset + 8:
-            break
-        low, high = struct.unpack_from("<II", payload, offset)
-        offset += 8
-        item_id = low or high
-        if item_id:
-            item_ids.append(item_id)
+    shop_id, category, string_length = struct.unpack_from("<III", payload)
+    offset = 12 + string_length * 2
+    if offset + 8 > len(payload):
+        return shop_id, category, []
+    count, = struct.unpack_from("<I", payload, offset + 4)
+    entries = payload[offset + 8:]
+    if not 1 <= count <= 64 or len(entries) != count * 8:
+        return shop_id, category, []
+    item_ids = [low or high for low, high in struct.iter_unpack("<II", entries)]
+    if not all(item_ids):
+        return shop_id, category, []
     return shop_id, category, item_ids
 
 
@@ -1040,13 +1084,11 @@ def buy_stock_for_character(char: Optional[Character], payload: bytes) -> tuple[
     if not char or not item_ids:
         return 1, shop_id, category, item_ids
 
-    added = 0
-    if getattr(char, "inventory", None) is None:
-        char.inventory = []
-    for item_id in item_ids:
-        slot = first_free_inventory_slot(char)
-        if slot is None:
-            break
+    used = {item.slot for item in inventory_items(char)}
+    slots = [slot for slot in range(inventory_slots(char)) if slot not in used]
+    if len(slots) < len(item_ids):
+        return 1, shop_id, category, item_ids
+    for slot, item_id in zip(slots, item_ids):
         char.inventory.append(
             InventoryItem(
                 slot=slot,
@@ -1056,17 +1098,12 @@ def buy_stock_for_character(char: Optional[Character], payload: bytes) -> tuple[
                 owner_id=char.char_id,
             )
         )
-        added += 1
-
-    if added:
-        db.save()
-    status = 0 if added == len(item_ids) else 1
-    return status, shop_id, category, item_ids
+    db.save()
+    return 0, shop_id, category, item_ids
 
 
 def make_pc_update_exp(char: Optional[Character]) -> bytes:
     w = PacketWriter()
-    w.write_u8(0)
     w.write_u16(getattr(char, "level", 1) if char else 1)
     w.write_u32(getattr(char, "exp", 0) if char else 0)
     w.write_u32(0)
@@ -1077,35 +1114,24 @@ def make_pc_update_exp(char: Optional[Character]) -> bytes:
 
 def make_pc_update_skill() -> bytes:
     w = PacketWriter()
-    w.write_u8(0)
-
-    # PcUpdateSkill = vector<u16>
-    # Known working skill id list from earlier tests.
+    # Each skill entry contains the ID and a second 16-bit value.
     skill_ids = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
 
     w.write_u32(len(skill_ids))
     for skill_id in skill_ids:
         w.write_u16(skill_id)
+        w.write_u16(0)
 
     return build_packet(Packet.PcUpdateSkill, w.getvalue())
 
 def make_pr_new_character(success: bool, char: Optional[Character] = None) -> bytes:
     w = PacketWriter()
-    w.write_u8(0)
-    w.write_u8(0 if success else 1)
+    w.write_u8(0 if success else 1) # +0x14: status
+    w.write_u8(0)                  # +0x15: u8
     if success and char:
         w.write_bytes(make_character_info_vector([char]))
     else:
         w.write_u32(0)
-    return build_packet(Packet.PrNewCharacter, w.getvalue())
-
-
-def make_pr_character_list(chars: list[Character]) -> bytes:
-    w = PacketWriter()
-    w.write_u8(0)
-    w.write_u8(0)
-    selected_car_mode = existing_character_list_selected_car_mode()
-    w.write_bytes(make_character_info_vector(chars, selected_car_mode))
     return build_packet(Packet.PrNewCharacter, w.getvalue())
 
 
@@ -1124,102 +1150,40 @@ def select_character_object(char_id: int) -> bytes:
     return struct.pack("<I", Packet.PqSelectCharacter) + w.getvalue()
 
 
-def make_pr_select_character_full(
-    success: bool,
-    char: Optional[Character] = None,
-    selected_car_mode: Optional[str] = None,
-    tail_zeroes: Optional[int] = None,
-    full_tail: bool = False,
-    pre_optional_zeroes: int = 0,
-    secondary_character_mode: Optional[str] = None,
-    secondary_route_mode: Optional[str] = None,
-) -> bytes:
-    w = PacketWriter()
-    w.write_u8(0)
-    if success and char:
-        car = get_selected_car(char)
-        if car is None:
-            car = Car(
-                car_id=char.selected_car_id or 0,
-                model_id=29,
-                name="escarabajo",
-            )
-
-        w.write_bytes(make_character_info_object(char, selected_car_mode))
-        w.write_bytes(
-            make_select_secondary_character_object(
-                char,
-                selected_car_mode,
-                secondary_character_mode,
-            )
-        )
-        w.write_bytes(make_car_info_object(car))
-        w.write_bytes(make_select_secondary_route_object(char, car, secondary_route_mode))
-        w.write_bytes(make_empty_car_inventory_object(car))
-    else:
-        dummy_char = Character(
-            char_id=0,
-            account_id=0,
-            name="",
-            selected_car_id=0,
-        )
-        dummy_car = Car(car_id=0, model_id=29, name="")
-        w.write_bytes(make_character_info_object(dummy_char))
-        w.write_bytes(make_select_secondary_character_object(dummy_char))
-        w.write_bytes(make_car_info_object(dummy_car))
-        w.write_bytes(make_select_secondary_route_object(dummy_char, dummy_car, secondary_route_mode))
-        w.write_bytes(make_empty_car_inventory_object(dummy_car))
-    if full_tail:
-        for _ in range(4):
-            w.write_u8(0)
-    else:
-        if pre_optional_zeroes > 0:
-            w.write_bytes(b"\x00" * pre_optional_zeroes)
-        for _ in range(4):
-            w.write_u8(0)
-    if tail_zeroes is None:
-        tail_zeroes = 0
-    if tail_zeroes > 0:
-        w.write_bytes(b"\x00" * tail_zeroes)
-    return build_packet(Packet.PrSelectCharacter, w.getvalue())
-
-
-def make_pr_select_character(
-    success: bool,
-    char: Optional[Character] = None,
-    selected_car_mode: Optional[str] = None,
-    tail_zeroes: Optional[int] = None,
-    full_tail: bool = False,
-    pre_optional_zeroes: int = 0,
-    secondary_character_mode: Optional[str] = None,
-    secondary_route_mode: Optional[str] = None,
-) -> bytes:
-    return make_pr_select_character_full(
-        success,
-        char,
-        selected_car_mode,
-        tail_zeroes,
-        full_tail,
-        pre_optional_zeroes,
-        secondary_character_mode,
-        secondary_route_mode,
+def make_pr_select_character(success: bool, char: Optional[Character] = None) -> bytes:
+    if not success or char is None:
+        char = Character(char_id=0, account_id=0, name="")
+    car = get_selected_car(char) or Car(
+        car_id=char.selected_car_id or 0, model_id="escarabajo", name="Escarabajo"
     )
+
+    w = PacketWriter()
+    # The client converts the public wire objects to its internal Sec types.
+    w.write_bytes(make_character_info_object(char))
+    w.write_bytes(make_inventory_object(char.char_id, inventory_slots(char)))
+    w.write_bytes(make_inventory_object(char.char_id))
+    w.write_bytes(make_car_info_object(car))
+    w.write_bytes(make_empty_car_inventory_object(car))
+    w.write_bytes(make_empty_car_inventory_object(car))
+    w.write_u32(Packet.CarUpgradeInfo)
+    w.write_bytes(bytes(3))
+    w.write_u32(car.car_id)
+    w.write_bytes(bytes(32))  # Sixteen upgrade values
+    w.write_bytes(bytes(9))   # Three flags and six absent optional objects
+    return build_packet(Packet.PrSelectCharacter, w.getvalue())
 
 
 def make_pr_enter_channel(success: bool, channel_id: int = 1) -> bytes:
     w = PacketWriter()
-    w.write_u8(0)
     w.write_u8(0 if success else 1)
     w.write_u32(channel_id if success else 0)
     return build_packet(Packet.PrEnterChannel, w.getvalue())
 
 
 def make_pr_enter_field(success: bool, enter_key: int = 1) -> bytes:
-    w = PacketWriter()
-    w.write_u8(0)
-    w.write_u32(enter_key if success else 0)
-    w.write_u32(0 if success else 1)
-    return build_packet(Packet.PrEnterField, w.getvalue())
+    from src.network.game_server import make_pr_enter_field as build_enter_field
+
+    return build_enter_field(success, enter_key)
 
 
 # ─── Session handler ──────────────────────────────────────────────────────────
@@ -1233,7 +1197,6 @@ class LoginSession:
         self.character: Optional[Character] = None
         self.pending_character_name: Optional[str] = None
         self.game_agent_list_sent = False
-        self.had_existing_characters_at_login = False
         peer = writer.get_extra_info("peername")
         self.peer = f"{peer[0]}:{peer[1]}" if peer else "?"
     def send(self, data: bytes):
@@ -1349,37 +1312,12 @@ class LoginSession:
 
     async def send_select_character_response_later(self, raw_char_id: int, char: Character):
         try:
-            selected_car_mode = "model" if self.had_existing_characters_at_login else None
-            select_tail_zeroes = 0 if self.had_existing_characters_at_login else None
-            select_full_tail = False
-            select_pre_optional_zeroes = 0
-            select_secondary_character_mode = "inventory" if self.had_existing_characters_at_login else None
-            select_secondary_route_mode = "inventory" if self.had_existing_characters_at_login else None
-            response = make_pr_select_character(
-                True,
-                char,
-                selected_car_mode,
-                select_tail_zeroes,
-                select_full_tail,
-                select_pre_optional_zeroes,
-                select_secondary_character_mode,
-                select_secondary_route_mode,
-            )
+            response = make_pr_select_character(True, char)
             self.send(response)
             await self.writer.drain()
             logger.info(
-                "PqSelectCharacter raw_id=%d selected_id=%d name=%r response_len=%d selected_car_mode=%s tail_zeroes=%s full_tail=%s pre_optional_zeroes=%d secondary=%s route_secondary=%s from %s",
-                raw_char_id,
-                char.char_id,
-                char.name,
-                len(response),
-                selected_car_mode,
-                select_tail_zeroes,
-                select_full_tail,
-                select_pre_optional_zeroes,
-                select_secondary_character_mode,
-                select_secondary_route_mode,
-                self.peer,
+                "PqSelectCharacter raw_id=%d selected_id=%d name=%r response_len=%d from %s",
+                raw_char_id, char.char_id, char.name, len(response), self.peer,
             )
             logger.debug(
                 "PrSelectCharacter raw to %s: %s",
@@ -1432,31 +1370,6 @@ class LoginSession:
         except (ConnectionResetError, BrokenPipeError):
             logger.info("New character response aborted: connection lost for %s", self.peer)
 
-    async def send_existing_character_list_later(self, send_agent_list_after: bool = False):
-        try:
-            if not self.account or not self.account.characters:
-                return
-            if not self.account or not self.account.characters:
-                return
-            response = make_pr_character_list(self.account.characters)
-            self.send(response)
-            await self.writer.drain()
-            selected_char = account_character(self.account)
-            selected_car = get_selected_car(selected_char) if selected_char else None
-            logger.info(
-                "SENT existing character list len=%d count=%d selected=%s selected_car_mode=%s car_id=%s model=%s grade=%s to %s",
-                len(response),
-                len(self.account.characters),
-                self.account.selected_char_id,
-                existing_character_list_selected_car_mode(),
-                selected_car.car_id if selected_car else None,
-                car_model_id(selected_car) if selected_car else None,
-                car_grade(selected_car) if selected_car else None,
-                self.peer,
-            )
-        except (ConnectionResetError, BrokenPipeError):
-            logger.info("Existing character list aborted: connection lost for %s", self.peer)
-
     async def run(self):
         logger.info("Client connected: %s", self.peer)
         ACTIVE_LOGIN_SESSIONS.add(self)
@@ -1474,6 +1387,7 @@ class LoginSession:
                 data = await asyncio.wait_for(self.reader.read(4096), timeout=120.0)
                 if not data:
                     break
+                logger.info("RAW DATA len=%d hex=%s from %s", len(data), data[:64].hex(" "), self.peer)
                 self.buf.feed(data)
                 for pkt_type, payload in self.buf.packets():
                     self.handle(pkt_type, payload)
@@ -1491,7 +1405,7 @@ class LoginSession:
 
     def handle(self, pkt_type: int, payload: bytes):
         pkt_name = packet_name(pkt_type)
-        logger.debug(
+        logger.info(
             "RECV %s class=0x%08X body_len=%d head=%s from %s",
             pkt_name,
             pkt_type,
@@ -1500,7 +1414,9 @@ class LoginSession:
             self.peer,
         )
 
-        if pkt_type == Packet.PqFirstPacket:
+        if pkt_type == Packet.PqGetServerList:
+            self.on_get_server_list(payload)
+        elif pkt_type == Packet.PqFirstPacket:
             self.on_first_packet(payload)
         elif pkt_type == Packet.PqLoginAgent:
             self.on_login_agent(payload)
@@ -1524,6 +1440,10 @@ class LoginSession:
             self.on_get_inventory(payload)
         elif pkt_type == Packet.PqBuyStock:
             self.on_buy_stock(payload)
+        elif pkt_type == Packet.PqBuyCar:
+            self.on_buy_car(payload)
+        elif pkt_type == Packet.PqGetCashBalance:
+            self.send(build_packet(Packet.PrGetCashBalance, struct.pack("<I", 0)))
         elif pkt_type == Packet.PqMoveInventoryItem:
             self.on_move_inventory_item(payload)
         elif pkt_type == Packet.PqMoveField:
@@ -1552,7 +1472,15 @@ class LoginSession:
 
     # ─── Packet handlers ──────────────────────────────────────────────────────
 
+    def on_get_server_list(self, payload: bytes):
+        logger.info("Handling PqGetServerList from %s", self.peer)
+        body = _build_server_list_body()
+        pkt = build_object_frame(Packet.PrGetServerList, body)
+        self.send(pkt)
+        logger.info("SENT PrGetServerList len=%d body=%d to %s", len(pkt), len(body), self.peer)
+
     def on_first_packet(self, payload: bytes):
+        version = RAYCITY_1325_VERSION
         if len(payload) >= 5:
             base_flag = payload[0]
             field20 = struct.unpack_from("<I", payload, 1)[0]
@@ -1564,14 +1492,19 @@ class LoginSession:
                 field20,
                 field20,
             )
+            if 1000 <= field20 <= 9999:
+                version = field20
+            elif 1000 <= (field20 & 0xFFFF) <= 9999:
+                version = field20 & 0xFFFF
         else:
             logger.info("PqFirstPacket from %s body_len=%d", self.peer, len(payload))
-        response = make_pr_first_packet()
+        response = make_pr_first_packet(status=0, version=version, patch_version=version)
         self.send(response)
         logger.info(
-            "SENT PrFirstPacket len=%d class=0x%08X status=0 version=0x052D to %s",
+            "SENT PrFirstPacket len=%d class=0x%08X status=0 version=0x%04X to %s",
             len(response),
             Packet.PrFirstPacket,
+            version,
             self.peer,
         )
 
@@ -1595,7 +1528,6 @@ class LoginSession:
         password = login_password_from_payload(payload)
         logger.info("PqUserLogin user=%r from %s", username, self.peer)
         self.account = db.authenticate(username, password)
-        self.had_existing_characters_at_login = bool(self.account and self.account.characters)
         response = make_pr_user_login(self.account, self.account is not None)
         self.send(response)
         logger.info(
@@ -1618,22 +1550,15 @@ class LoginSession:
                 )
             except Exception:
                 logger.debug("Could not arm UDP enter key after PrUserLogin", exc_info=True)
-        has_existing_characters = self.had_existing_characters_at_login
-        send_existing_character_list = has_existing_characters
-        send_agent_list_on_login = self.account is not None
-        if send_agent_list_on_login and not send_existing_character_list:
-            self.send_game_agent_list("user_login")
-        if send_existing_character_list:
-            asyncio.create_task(
-                self.send_existing_character_list_later(
-                    send_agent_list_after=bool(send_agent_list_on_login)
-                )
-            )
+            if self.account.selected_char_id:
+                self.send_game_agent_list("user_login")
 
     def on_check_exist_char(self, payload: bytes):
         name = extract_name_candidate(payload) or f"Player{db.next_char_id_hint()}"
         self.pending_character_name = name
         exists = db.check_name_exists(name)
+        if exists and self.account and not self.account.selected_char_id:
+            exists = account_character_by_name(self.account, name) is None
         logger.info(
             "PqCheckExistCharacter name=%r exists=%s body_len=%d head=%s",
             name,
@@ -1703,7 +1628,7 @@ class LoginSession:
         if not self.account:
             self.send(make_pr_select_character(False))
             return
-        char_id = read_base_u32(payload)
+        char_id = struct.unpack_from("<I", payload)[0] if len(payload) >= 4 else 0
         char = account_character(self.account, char_id)
         if char:
             self.account.selected_char_id = char.char_id
@@ -1849,6 +1774,21 @@ class LoginSession:
             self.peer,
         )
 
+    def on_buy_car(self, payload: bytes):
+        if len(payload) < 2:
+            self.send(build_packet(Packet.PrBuyCar, struct.pack("<I", 1)))
+            return
+        model_id, = struct.unpack_from("<H", payload)
+        offer = DEALER_CARS.get(str(model_id))
+        char = self.character or (account_character(self.account) if self.account else None)
+        car = None
+        if offer and char and char.level >= offer["level"]:
+            car = db.buy_car(char, model_id, offer["name"], offer["price"])
+        self.send(build_packet(Packet.PrBuyCar, struct.pack("<I", 0 if car else 1)))
+        if car:
+            self.send(make_pc_update_money(char))
+        logger.info("PqBuyCar model=%d purchased_id=%s from %s", model_id, car.car_id if car else None, self.peer)
+
     def on_move_inventory_item(self, payload: bytes):
         char = self.character
         if self.account:
@@ -1946,6 +1886,7 @@ class LoginSession:
         logger.info("PqEnterChannel body_len=%d head=%s from %s",
                     len(payload), payload[:32].hex(" "), self.peer)
         self.send(make_pr_enter_channel(True, channel_id=1))
+        self.send_game_agent_list("enter_channel")
 
 
 # ─── Server entry point ───────────────────────────────────────────────────────

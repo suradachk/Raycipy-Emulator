@@ -1,0 +1,9 @@
+RayCity/
+__pycache__/
+*.py[cod]
+*$py.class
+.git/
+.env
+.idea/
+.vscode/
+data/

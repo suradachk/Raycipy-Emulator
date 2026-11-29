@@ -12,6 +12,8 @@ class Packet:
     PcFirstAccept = packet_id("PcFirstAccept")
     PqFirstPacket = packet_id("PqFirstPacket")
     PrFirstPacket = packet_id("PrFirstPacket")
+    PqGetServerList = packet_id("PqGetServerList")
+    PrGetServerList = packet_id("PrGetServerList")
 
     # Login / channel
     PqLoginAgent = packet_id("PqLoginAgent")
@@ -52,6 +54,10 @@ class Packet:
     PrGetInventory = packet_id("PrGetInventory")
     PqBuyStock = packet_id("PqBuyStock")
     PrBuyStock = packet_id("PrBuyStock")
+    PqBuyCar = packet_id("PqBuyCar")
+    PrBuyCar = packet_id("PrBuyCar")
+    PqGetCashBalance = packet_id("PqGetCashBalance")
+    PrGetCashBalance = packet_id("PrGetCashBalance")
     PqMoveInventoryItem = packet_id("PqMoveInventoryItem")
     PrMoveInventoryItem = packet_id("PrMoveInventoryItem")
 
@@ -85,6 +91,7 @@ class Packet:
     FieldRaceDestNode = packet_id("FieldRaceDestNode")
     CarInfo = packet_id("CarInfo")
     SecCarInfo = packet_id("SecCarInfo")
+    CarUpgradeInfo = packet_id("CarUpgradeInfo")
     Inventory = packet_id("Inventory")
 
 

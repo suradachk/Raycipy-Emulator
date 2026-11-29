@@ -1,13 +1,29 @@
 import asyncio
 import logging
+import os
 
 logger = logging.getLogger("HttpServer")
+
+
+def get_channels() -> list[dict]:
+    ip = os.environ.get("RAYCITY_SERVER_IP", "127.0.0.1").strip()
+    port = int(os.environ.get("RAYCITY_LOGIN_PORT", "2180"))
+    return [
+        {"name": "Channel 1 (Ready)", "ip": ip, "port": port},
+        {"name": "Channel 2 (Smooth)", "ip": ip, "port": port},
+    ]
+
+
+def get_qa_channels() -> list[dict]:
+    ip = os.environ.get("RAYCITY_SERVER_IP", "127.0.0.1").strip()
+    port = int(os.environ.get("RAYCITY_LOGIN_PORT", "2180"))
+    return [{"name": "QA-Channel 1", "ip": ip, "port": port}]
 
 
 def build_serverlist(server_name: str, channels: list[dict]) -> bytes:
     lines = [
         "<?xml version='1.0' encoding='UTF-16'?>",
-        "<server>",
+        "<serverlist>",
         f'\t<server name="{server_name}">',
     ]
     for ch in channels:
@@ -18,18 +34,9 @@ def build_serverlist(server_name: str, channels: list[dict]) -> bytes:
         lines.append(f'\t\t\t<ip>{ip}</ip>')
         lines.append(f'\t\t\t<port>{port}</port>')
         lines.append('\t\t</channel>')
-    lines += ["\t</server>", "</server>"]
+    lines += ["\t</server>", "</serverlist>"]
     xml_str = "\r\n".join(lines)
     return b"\xff\xfe" + xml_str.encode("utf-16-le")
-
-
-CHANNELS = [
-    {"name": "일반-1", "ip": "127.0.0.1", "port": 2180},
-]
-
-QA_CHANNELS = [
-    {"name": "QA-일반-1", "ip": "127.0.0.1", "port": 2180},
-]
 
 
 class HttpServerProtocol(asyncio.Protocol):
@@ -56,11 +63,10 @@ class HttpServerProtocol(asyncio.Protocol):
 
             request_path = path.split("?", 1)[0].lower()
 
-            if request_path == "/serverlist.xml":
-                body = build_serverlist("레이시티", CHANNELS)
-                response = self._ok_response(body)
-            elif request_path == "/qa/serverlist.xml":
-                body = build_serverlist("레이시티 QA", QA_CHANNELS)
+            if "serverlist.xml" in request_path:
+                server_name = "RayCity QA" if "qa" in request_path else "RayCity Server"
+                channels = get_qa_channels() if "qa" in request_path else get_channels()
+                body = build_serverlist(server_name, channels)
                 response = self._ok_response(body)
             else:
                 response = b"HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n"

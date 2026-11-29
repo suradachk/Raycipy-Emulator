@@ -137,19 +137,13 @@ def make_pr_enter_field_payload(header: bytes, enter_key: int) -> bytes:
     return header + build_object_payload(Packet.PrEnterField, packet_body(enter_key, 0))
 
 
-def make_pr_udp_echo_payload(header: bytes, enter_key: int) -> bytes:
-    # dword_A5E610 (PrUdpEcho) is the UDP object the login field-wait loop
-    return header + build_object_payload(
-        Packet.PrUdpEcho,
-        b"\x00" + struct.pack("<I", enter_key & 0xFFFFFFFF),
-    )
+def make_pr_udp_echo_payload(header: bytes, challenge: int) -> bytes:
+    return header + build_object_payload(Packet.PrUdpEcho, struct.pack("<I", challenge))
 
 
-def make_pr_time_sync_payload(header: bytes, server_time: int) -> bytes:
-    return header + build_object_payload(
-        Packet.PrTimeSync,
-        b"\x00" + struct.pack("<I", server_time & 0xFFFFFFFF),
-    )
+def make_time_sync_body(client_tick: int) -> bytes:
+    server_tick = (time.monotonic_ns() // 1_000_000) & 0xFFFFFFFF
+    return struct.pack("<III", client_tick, server_tick, server_tick)
 
 
 def env_enabled(name: str, default: str = "0") -> bool:
@@ -193,7 +187,6 @@ class UdpPeerState:
     enter_key: int
     last_seed: int
     last_seen: float
-    sent_enter_field: bool = False
     handshake_log_count: int = 0
     handshake_generation: int = 0
 
@@ -275,7 +268,7 @@ class RaycityUdpProtocol(asyncio.DatagramProtocol):
                 # The client can reuse the same UDP source port after returning to
                 # character select. Treat each newly armed login/select key as a
                 # fresh handshake so relogin can receive PrUdpEcho again.
-                state.sent_enter_field = False
+                state.handshake_log_count = 0
                 state.handshake_generation = _UDP_HANDSHAKE_GENERATION
             state.header = header
             state.enter_key = enter_key
@@ -299,40 +292,35 @@ class RaycityUdpProtocol(asyncio.DatagramProtocol):
                 self.peer_name(peer),
             )
 
-        if plain_packet == Packet.PqUdpEcho or plain_packet is None:
-            self.send_enter_field(peer, state, "pq_udp_echo" if plain_packet else "raw_udp")
-        elif plain_packet == Packet.PqTimeSync:
-            self.send_time_sync(peer, state)
+        if plain_packet == Packet.PqUdpEcho and len(payload) >= packet_offset + 12:
+            challenge, = struct.unpack_from("<I", payload, packet_offset + 4)
+            self.send_udp_echo(peer, state, challenge)
+        elif plain_packet == Packet.PqTimeSync and len(payload) >= packet_offset + 8:
+            client_tick, = struct.unpack_from("<I", payload, packet_offset + 4)
+            self.send_time_sync(peer, state, client_tick)
 
-    def send_time_sync(self, peer: tuple[str, int], state: UdpPeerState) -> None:
+    def send_time_sync(self, peer: tuple[str, int], state: UdpPeerState, client_tick: int) -> None:
         if self.transport is None:
             return
-        server_time = int(time.time() * 1000) & 0xFFFFFFFF
-        payload = make_pr_time_sync_payload(state.header, server_time)
+        payload = state.header + build_object_payload(Packet.PrTimeSync, make_time_sync_body(client_tick))
         reply_seed = self.allocate_seed(state.last_seed)
         state.last_seed = reply_seed
         frame = build_udp_frame(payload, reply_seed, RAYCITY_UDP_CHECKSUM_XOR)
         self.transport.sendto(frame, peer)
         if log_time_sync():
             logger.info(
-                "SENT UDP PrTimeSync len=%d class=0x%08X server_time=%d header=%s to %s",
+                "SENT UDP PrTimeSync len=%d class=0x%08X client_tick=%d header=%s to %s",
                 len(frame),
                 Packet.PrTimeSync,
-                server_time,
+                client_tick,
                 state.header.hex(" "),
                 self.peer_name(peer),
             )
 
-    def send_enter_field(self, peer: tuple[str, int], state: UdpPeerState, reason: str) -> None:
-        if state.sent_enter_field:
+    def send_udp_echo(self, peer: tuple[str, int], state: UdpPeerState, challenge: int) -> None:
+        if self.transport is None:
             return
-        self.send_enter_field_now(peer, state, reason)
-
-    def send_enter_field_now(self, peer: tuple[str, int], state: UdpPeerState, reason: str) -> None:
-        if self.transport is None or state.sent_enter_field:
-            return
-        enter_key = state.enter_key or _LAST_ENTER_KEY or 1
-        echo_payload = make_pr_udp_echo_payload(state.header, enter_key)
+        echo_payload = make_pr_udp_echo_payload(state.header, challenge)
         reply_seed = self.allocate_seed(state.last_seed)
         state.last_seed = reply_seed
         echo_frame = build_udp_frame(
@@ -341,14 +329,12 @@ class RaycityUdpProtocol(asyncio.DatagramProtocol):
             RAYCITY_UDP_CHECKSUM_XOR,
         )
         self.transport.sendto(echo_frame, peer)
-        state.sent_enter_field = True
         if udp_verbose() or state.handshake_log_count == 0:
             logger.info(
-                "SENT UDP PrUdpEcho reason=%s len=%d class=0x%08X enter_key=%d generation=%d to %s",
-                reason,
+                "SENT UDP PrUdpEcho len=%d class=0x%08X challenge=%d generation=%d to %s",
                 len(echo_frame),
                 Packet.PrUdpEcho,
-                enter_key,
+                challenge,
                 state.handshake_generation,
                 self.peer_name(peer),
             )
